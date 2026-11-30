@@ -1,0 +1,13 @@
+# Activeer dit profiel alleen op testomgevingen.
+janitor:
+  enabled: true
+  max-rows: 100
+
+spring:
+  jackson:
+    deserialization:
+      # voorkomt afronding van grote decimalen
+      use-big-decimal-for-floats: true
+  mvc:
+    problemdetails:
+      enabled: true

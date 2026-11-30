@@ -1,0 +1,7 @@
+spring:
+  application:
+    name: generic-janitor
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/postgres}
+    username: ${DB_USERNAME:janitor}
+    password: ${DB_PASSWORD:}
