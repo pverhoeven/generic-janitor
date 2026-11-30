@@ -1,15 +1,16 @@
 package nl.jkmv.janitor;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.stream.Collectors;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.MultiValueMap;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
@@ -20,6 +21,9 @@ import tools.jackson.databind.ObjectMapper;
 @Service
 @ConditionalOnBooleanProperty("janitor.enabled")
 public class JanitorService {
+
+    /** Gereserveerde queryparameter: ?_isNull=kolom wordt "kolom IS NULL". */
+    private static final String IS_NULL = "_isNull";
 
     private final JdbcClient jdbc;
     private final ObjectMapper json;
@@ -34,7 +38,7 @@ public class JanitorService {
     @Transactional
     public String insert(String schema, String table, Map<String, Object> values) {
         String target = target(schema, table);
-        Set<String> columns = columns(schema, table);
+        Map<String, String> columns = columns(schema, table);
         requireNotEmpty(values, "values");
         String names = values.keySet().stream()
                 .map(c -> column(c, columns))
@@ -47,22 +51,22 @@ public class JanitorService {
     }
 
     @Transactional(readOnly = true)
-    public String search(String schema, String table, Map<String, Object> filter, Integer expectedRows) {
+    public String search(String schema, String table, MultiValueMap<String, String> filter, Integer expectedRows) {
         String target = target(schema, table);
-        String where = where(filter, columns(schema, table));
+        Filter where = filter(filter, columns(schema, table));
 
         // Een rij meer ophalen dan toegestaan, zodat we overschrijding zien.
         String sql = "SELECT to_jsonb(t.*)::text FROM %1$s AS t, jsonb_populate_record(NULL::%1$s, ?::jsonb) AS f WHERE %2$s LIMIT %3$d"
-                .formatted(target, where, properties.maxRows() + 1);
+                .formatted(target, where.sql(), properties.maxRows() + 1);
 
-        return execute(sql, List.of(toJson(filter)), expectedRows);
+        return execute(sql, List.of(toJson(where.values())), expectedRows);
     }
 
     @Transactional
-    public String update(String schema, String table, Map<String, Object> filter, Map<String, Object> values, Integer expectedRows) {
+    public String update(String schema, String table, MultiValueMap<String, String> filter, Map<String, Object> values, Integer expectedRows) {
         String target = target(schema, table);
-        Set<String> columns = columns(schema, table);
-        String where = where(filter, columns);
+        Map<String, String> columns = columns(schema, table);
+        Filter where = filter(filter, columns);
         requireNotEmpty(values, "values");
         String set = values.keySet().stream()
                 .map(c -> column(c, columns))
@@ -70,20 +74,20 @@ public class JanitorService {
                 .collect(Collectors.joining(", "));
 
         String sql = "UPDATE %1$s AS t SET %2$s FROM jsonb_populate_record(NULL::%1$s, ?::jsonb) AS v, jsonb_populate_record(NULL::%1$s, ?::jsonb) AS f WHERE %3$s RETURNING to_jsonb(t.*)::text"
-                .formatted(target, set, where);
+                .formatted(target, set, where.sql());
 
-        return execute(sql, List.of(toJson(values), toJson(filter)), expectedRows);
+        return execute(sql, List.of(toJson(values), toJson(where.values())), expectedRows);
     }
 
     @Transactional
-    public String delete(String schema, String table, Map<String, Object> filter, Integer expectedRows) {
+    public String delete(String schema, String table, MultiValueMap<String, String> filter, Integer expectedRows) {
         String target = target(schema, table);
-        String where = where(filter, columns(schema, table));
+        Filter where = filter(filter, columns(schema, table));
 
         String sql = "DELETE FROM %1$s AS t USING jsonb_populate_record(NULL::%1$s, ?::jsonb) AS f WHERE %2$s RETURNING to_jsonb(t.*)::text"
-                .formatted(target, where);
+                .formatted(target, where.sql());
 
-        return execute(sql, List.of(toJson(filter)), expectedRows);
+        return execute(sql, List.of(toJson(where.values())), expectedRows);
     }
 
     /** Een exception na de uitvoering zorgt voor een rollback van de transactie. */
@@ -105,31 +109,52 @@ public class JanitorService {
         return quote(schema) + "." + quote(table);
     }
 
-    /** Geen kolommen betekent: de tabel bestaat niet of de databasegebruiker heeft geen rechten. */
-    private Set<String> columns(String schema, String table) {
-        Set<String> columns = jdbc.sql("SELECT column_name FROM information_schema.columns WHERE table_schema = ? AND table_name = ?")
+    /**
+     * Kolomnaam met datatype. Geen kolommen betekent: de tabel bestaat niet of de
+     * databasegebruiker heeft geen rechten.
+     */
+    private Map<String, String> columns(String schema, String table) {
+        Map<String, String> columns = jdbc.sql("SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = ? AND table_name = ?")
                 .params(schema, table)
-                .query(String.class)
-                .set();
+                .query((rs, rowNum) -> Map.entry(rs.getString(1), rs.getString(2)))
+                .list()
+                .stream()
+                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
         if (columns.isEmpty()) {
             throw error(HttpStatus.NOT_FOUND, "Tabel niet gevonden of geen rechten: " + schema + "." + table);
         }
         return columns;
     }
 
-    /** Alleen gelijkheid, gecombineerd met AND. null wordt IS NULL. */
-    private String where(Map<String, Object> filter, Set<String> columns) {
-        requireNotEmpty(filter, "filter");
+    private record Filter(String sql, Map<String, Object> values) {}
+
+    /** Alleen gelijkheid en IS NULL, gecombineerd met AND. */
+    private Filter filter(MultiValueMap<String, String> parameters, Map<String, String> columns) {
         List<String> conditions = new ArrayList<>();
-        filter.forEach((name, value) -> {
+        Map<String, Object> values = new LinkedHashMap<>();
+        parameters.forEach((name, list) -> {
+            if (name.equals(IS_NULL)) {
+                list.forEach(c -> conditions.add("t." + column(c, columns) + " IS NULL"));
+                return;
+            }
             String c = column(name, columns);
-            conditions.add(value == null ? "t." + c + " IS NULL" : "t." + c + " = f." + c);
+            if (list.size() != 1) {
+                throw error(HttpStatus.BAD_REQUEST, "Parameter komt meer dan een keer voor: " + name);
+            }
+            if (columns.get(name).startsWith("json")) {
+                throw error(HttpStatus.BAD_REQUEST, "Filteren op json/jsonb wordt niet ondersteund: " + name);
+            }
+            conditions.add("t." + c + " = f." + c);
+            values.put(name, list.getFirst());
         });
-        return String.join(" AND ", conditions);
+        if (conditions.isEmpty()) {
+            throw error(HttpStatus.BAD_REQUEST, "Minimaal een filter is verplicht");
+        }
+        return new Filter(String.join(" AND ", conditions), values);
     }
 
-    private String column(String name, Set<String> columns) {
-        if (!columns.contains(name)) {
+    private String column(String name, Map<String, String> columns) {
+        if (!columns.containsKey(name)) {
             throw error(HttpStatus.BAD_REQUEST, "Onbekende kolom: " + name);
         }
         return quote(name);
